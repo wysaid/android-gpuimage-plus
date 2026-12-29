@@ -1,0 +1,49 @@
+name: CodeQL Java manual build preflight
+on:
+  push:
+    branches: [ci/codeql-java-manual-preflight]
+permissions:
+  contents: read
+
+jobs:
+  manual-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Trace the existing Android assemble build with a CI-only heap override
+        shell: bash
+        run: |
+          set -euo pipefail
+          codeql=$(find "${RUNNER_TOOL_CACHE}/CodeQL" -path '*/x64/codeql/codeql' -type f | sort -V | tail -n 1)
+          test -x "$codeql"
+          "$codeql" version
+          chmod +x gradlew
+          cat > "$RUNNER_TEMP/build-java-for-codeql.sh" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          ./gradlew --no-daemon '-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8' assemble
+          SCRIPT
+          chmod +x "$RUNNER_TEMP/build-java-for-codeql.sh"
+          "$codeql" database create "$RUNNER_TEMP/cge-java-db" --language=java-kotlin --source-root="$GITHUB_WORKSPACE" --command="$RUNNER_TEMP/build-java-for-codeql.sh" --threads=2
+          "$codeql" database analyze "$RUNNER_TEMP/cge-java-db" codeql/java-queries:codeql-suites/java-code-scanning.qls --format=sarifv2.1.0 --output="$RUNNER_TEMP/cge-java.sarif" --threads=2
+          python3 - "$RUNNER_TEMP/cge-java.sarif" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              runs = json.load(f)["runs"]
+          assert runs
+          for run in runs:
+              rules = run.get("tool", {}).get("driver", {}).get("rules", [])
+              assert rules, "No rules executed"
+              print(f"SARIF rules: {len(rules)}; results: {len(run.get('results', []))}")
+              for invocation in run.get("invocations", []):
+                  if "executionSuccessful" in invocation:
+                      assert invocation["executionSuccessful"]
+          PY
+          git diff --exit-code -- gradle.properties gradlew gradlew.bat
